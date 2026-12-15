@@ -1,108 +1,163 @@
 #!/bin/bash
 
-### backup-mediawiki.sh
-#   Modified from https://serom.eu/index.php/Backup_du_SeRoM_Wiki
-#   Also bits from https://wiki.mageia.org/en/Notes_on_moving_a_mediawiki#Appendix-1:_mk_wiki_backup_script
+# modified from http://serom.no-ip.org/index.php/Backup_du_SeRoM_Wiki
+# cc: by, sa
 
-# Usage
-#   Create a backup-mediawiki user and make it run the script via cron
-#   Essential data is extracted to xzipped tar files which can be copied to another computer
+# Exit codes:
+#   2 - Wiki web dir does not exist
+#   3 - MySQL dump failed
+#   4 - Insufficient disk space
 
-# Caution
-#   Backup wiki content contains security sensitive data. Protect by restricting access.
-
-# References
-#   https://sharkysoft.com/wiki/how_to_move_a_MediaWiki_wiki_from_one_server_to_another
-#   https://www.mediawiki.org/wiki/Manual:Moving_a_wiki
-#   https://lists.wikimedia.org/pipermail/mediawiki-l/2008-August/028294.html
-#   https://www.mediawiki.org/wiki/Manual:Backing_up_a_wiki/Duesentrieb%27s_backup_script
-#   https://www.mediawiki.org/wiki/Manual:DumpBackup.php
-#   https://github.com/WikiTeam/wikiteam
-#   https://www.mediawiki.org/wiki/Manual:Internet_Archive
-
-# Exit error codes
-#   1 - SSH failed
-#   2 - Nothing to backup! $WIKI_WEB_DIR does not exist.
-#   3 - MySQL Dump failed
-
-
-#todo: incorporate more ideas from above variations of the backup script
-#todo: output?
-
-
-# Script output will be redirected and discarded
-exec > /dev/null
-
-# Definition of variables
-ERR_NUM=0
-BKP_DIR="/home/backupwiki/mediawiki"
+LOG=/var/log/wikibackup.log
+BKP_DIR="/home/wikibackup/mediawiki"
 WIKI_WEB_DIR="/var/www/wiki.thingsandstuff.org"
+MIN_FREE_MB=2048
+KEEP_DAYS=7
+MIN_KEEP=3
+MONTHLY_KEEP=12         # earliest archive of each month is kept for this many months
+MIN_FINAL_BYTES=10485760  # 10 MiB — reject final archive below this
+SHRINK_THRESHOLD=0.5      # refuse to prune if newest backup < 50% of avg existing
 
-DB_SERV=`grep "wgDBserver" $WIKI_WEB_DIR/LocalSettings.php | cut -d\" -f2`
-DB_NAME=`grep "wgDBname" $WIKI_WEB_DIR/LocalSettings.php | cut -d\" -f2`
-DB_LOGIN=`grep "wgDBuser" $WIKI_WEB_DIR/LocalSettings.php | cut -d\" -f2`
-DB_PASS=`grep '^\$wgDBpassword' $WIKI_WEB_DIR/LocalSettings.php | cut -d\" -f2`
+log() { echo "$(date -Iseconds) $*" | tee -a "$LOG" >&2; }
 
-# SSH_HOST=""
-# SSH_LOGIN="backup"
-# SSH_DIR="/home/backup/mediawiki"
-# SSH_PORT="21"
+log "Backup started"
 
-
-# Ensure backup directory exists
-if [ ! -d $BKP_DIR ]; then
-     mkdir -p $BKP_DIR;
-fi
+# Ensure backup directories exist
+mkdir -p "$BKP_DIR/archivedwiki"
 
 # Ensure wiki directory exists
-if [ ! -d $WIKI_WEB_DIR ]; then
-     ERR_NUM=2
-     echo "Nothing to backup! $WIKI_WEB_DIR does not exist."
-     exit $ERR_NUM
+if [ ! -d "$WIKI_WEB_DIR" ]; then
+    log "ERROR: $WIKI_WEB_DIR does not exist, nothing to backup"
+    exit 2
 fi
 
-# Take a copy of the previous archive
-if [ -a $BKP_DIR/archivedwiki/mediawiki-backup.tar ]; then
-                 rm -f $BKP_DIR/mediawiki-backup.tar.old
-                 mv $BKP_DIR/archivedwiki/mediawiki-backup.tar $BKP_DIR/mediawiki-backup.tar.old
+# Check available disk space
+FREE_MB=$(df -m "$BKP_DIR" | awk 'NR==2 {print $4}')
+if [ "$FREE_MB" -lt "$MIN_FREE_MB" ]; then
+    log "ERROR: Only ${FREE_MB}MB free on backup partition, need ${MIN_FREE_MB}MB"
+    exit 4
+fi
+log "Disk space OK: ${FREE_MB}MB free"
+
+# Parse DB credentials from LocalSettings.php
+DB_NAME=$(grep "wgDBname"     "$WIKI_WEB_DIR/LocalSettings.php" | cut -d\" -f2)
+DB_LOGIN=$(grep "wgDBuser"    "$WIKI_WEB_DIR/LocalSettings.php" | cut -d\" -f2)
+DB_PASS=$(grep "^\$wgDBpassword" "$WIKI_WEB_DIR/LocalSettings.php" | cut -d\" -f2)
+
+if [ -z "$DB_NAME" ] || [ -z "$DB_LOGIN" ]; then
+    log "ERROR: Could not parse DB credentials from LocalSettings.php"
+    exit 3
 fi
 
+# Date-stamped rotation
+STAMP=$(date +%Y%m%d_%H%M)
 
-# Take a SQL dump, hehe
-echo "Compressing SQL"
-nice -n 19 mysqldump --single-transaction -u $DB_LOGIN --password=$DB_PASS $DB_NAME -c | xz > $BKP_DIR/mediawiki-sql-backup.xz
+# Prune old archives — but only if we have enough to still keep MIN_KEEP after,
+# and only if existing backups aren't suspiciously small (protects against
+# a DB failure replacing good backups with tiny ones over multiple days).
+# The earliest archive of each month is exempt for MONTHLY_KEEP months as a
+# long-term snapshot, so a prolonged silent failure cannot rotate all good
+# backups out of existence.
+prune_archives() {
+    local dir="$1" keep_days="$2" min_keep="$3" monthly_keep="$4"
+    local all=()
+    while IFS= read -r f; do all+=("$f"); done < <(
+        find "$dir" -maxdepth 1 -name "mediawiki-backup*.tar" -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | awk '{print $2}'
+    )
+    local total=${#all[@]}
+    if [ "$total" -le "$min_keep" ]; then
+        log "Only $total archives, keeping all (min_keep=$min_keep)"
+        return
+    fi
+    # Compute average size of existing backups for shrink detection
+    local avg_bytes=0 n=0
+    for f in "${all[@]}"; do
+        local sz; sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+        avg_bytes=$((avg_bytes + sz)); n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] && avg_bytes=$((avg_bytes / n))
 
-# Ensure dump worked
-MySQL_RET_CODE=$?
-if [ $MySQL_RET_CODE != 0 ]; then
-     ERR_NUM=3
-     echo "MySQL Dump failed! (return code of MySQL: $MySQL_RET_CODE)"
-     exit $ERR_NUM
+    # Earmark earliest archive of each month as the monthly snapshot
+    local -A month_first=()
+    local f
+    while IFS= read -r f; do
+        local ym=${f##*-}; ym=${ym:0:6}
+        [ -z "${month_first[$ym]+x}" ] && month_first[$ym]="$f"
+    done < <(printf '%s\n' "${all[@]}" | sort)
+    local monthly_days=$((monthly_keep * 31))
+
+    local pruned=0 kept_monthly=0
+    for f in "${all[@]:$min_keep}"; do
+        local age_days; age_days=$(( ( $(date +%s) - $(stat -c%Y "$f" 2>/dev/null || echo 0) ) / 86400 ))
+        if [ "$age_days" -ge "$keep_days" ]; then
+            # Monthly snapshot: earliest of its month, retained monthly_keep months
+            local ym=${f##*-}; ym=${ym:0:6}
+            if [ "$age_days" -lt "$monthly_days" ] && [ "${month_first[$ym]}" = "$f" ]; then
+                kept_monthly=$((kept_monthly + 1)); continue
+            fi
+            # Shrink guard: if this backup is < SHRINK_THRESHOLD of avg, skip pruning
+            # (a tiny backup means the DB may have been wiped — keep older good ones)
+            local sz; sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+            if [ "$avg_bytes" -gt 0 ] && [ "$sz" -lt $((avg_bytes * 50 / 100)) ]; then
+                log "WARNING: $f is ${sz}B, avg is ${avg_bytes}B — skipping prune (possible DB failure)"
+                continue
+            fi
+            rm -f "$f"; pruned=$((pruned + 1))
+        fi
+    done
+    log "Pruned $pruned archive(s) older than ${keep_days} days (kept $total, min_keep=$min_keep, monthly_snapshots=$kept_monthly)"
+}
+
+prune_archives "$BKP_DIR/archivedwiki" "$KEEP_DAYS" "$MIN_KEEP" "$MONTHLY_KEEP"
+
+# SQL dump — use pipefail so mysqldump failure propagates through the pipe to xz
+log "Starting SQL dump"
+set -o pipefail
+nice -n 19 mysqldump --single-transaction -u "$DB_LOGIN" --password="$DB_PASS" "$DB_NAME" -c \
+    2>> "$LOG" | xz > "$BKP_DIR/mediawiki-sql-backup.xz"
+DUMP_RET=$?
+set +o pipefail
+
+if [ $DUMP_RET -ne 0 ]; then
+    log "ERROR: mysqldump/xz pipeline failed (exit $DUMP_RET)"
+    rm -f "$BKP_DIR/mediawiki-sql-backup.xz"
+    exit 3
 fi
 
-# Tar a copy of the site directory
-echo "Compressing site files"
-nice -n 19 tar cJf $BKP_DIR/mediawiki-php-backup.xz $WIKI_WEB_DIR/
+SQL_SIZE=$(du -sh "$BKP_DIR/mediawiki-sql-backup.xz" | cut -f1)
+log "SQL dump complete: $SQL_SIZE compressed"
 
-# Add compressed sql to site archive
-echo "Archiving SQL and site, removing tmp files"
-nice -n 19 tar -c --remove-files -f $BKP_DIR/mediawiki-backup.tar $BKP_DIR/mediawiki-sql-backup.xz $BKP_DIR/mediawiki-php-backup.xz
-
-# Send the archive on an other host
-# if [ `ssh -p $SSH_PORT $SSH_LOGIN@$SSH_HOST uname` ]; then
-#      scp -P $SSH_PORT $BKP_DIR/mediawiki-backup.tar.bz2 $SSH_LOGIN@$SSH_HOST:$SSH_DIR/
-# else
-#      ERR_NUM=1
-#      echo "SSH connection to scp the backup failed!"
-#      exit $ERR_NUM
-# fi
-# 
-# or use a cron job
-# see also: https://github.com/andreafabrizi/Dropbox-Uploader
-
-# Move archived wiki to folder on it's own
-if [ -a $BKP_DIR/mediawiki-backup.tar ]; then
-        mv $BKP_DIR/mediawiki-backup.tar $BKP_DIR/archivedwiki/mediawiki-backup.tar
+# Sanity check — reject suspiciously small dumps (under 10KB compressed)
+SQL_BYTES=$(stat -c%s "$BKP_DIR/mediawiki-sql-backup.xz")
+if [ "$SQL_BYTES" -lt 10240 ]; then
+    log "ERROR: SQL dump is only ${SQL_BYTES} bytes — likely empty/corrupt, aborting"
+    rm -f "$BKP_DIR/mediawiki-sql-backup.xz"
+    exit 3
 fi
 
-exit $ERR_NUM
+# Tar site files (best-effort — wikibackup may lack read access to some paths)
+log "Compressing site files"
+nice -n 19 tar cJhf "$BKP_DIR/mediawiki-php-backup.xz" "$WIKI_WEB_DIR/" 2>> "$LOG" || \
+    log "WARNING: site file tar exited non-zero (partial backup)"
+
+# Pack both into final archive
+log "Archiving into mediawiki-backup.tar"
+nice -n 19 tar -c --remove-files -f "$BKP_DIR/mediawiki-backup.tar" \
+    "$BKP_DIR/mediawiki-sql-backup.xz" "$BKP_DIR/mediawiki-php-backup.xz" 2>> "$LOG"
+
+# Final size sanity check — protects against a partial/wiped backup
+# replacing good archives in the synced folder
+FINAL_BYTES=$(stat -c%s "$BKP_DIR/mediawiki-backup.tar" 2>/dev/null || echo 0)
+if [ "$FINAL_BYTES" -lt "$MIN_FINAL_BYTES" ]; then
+    log "ERROR: Final archive is only ${FINAL_BYTES} bytes (min ${MIN_FINAL_BYTES}) — aborting, keeping existing backups"
+    rm -f "$BKP_DIR/mediawiki-backup.tar"
+    exit 3
+fi
+
+# Move to syncthing-watched folder
+mv "$BKP_DIR/mediawiki-backup.tar" "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.tar"
+
+FINAL_SIZE=$(du -sh "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.tar" | cut -f1)
+log "Backup complete: archivedwiki/mediawiki-backup-${STAMP}.tar ($FINAL_SIZE)"
+exit 0
