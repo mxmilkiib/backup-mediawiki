@@ -5,7 +5,7 @@
 
 # Exit codes:
 #   2 - Wiki web dir does not exist
-#   3 - MySQL dump failed
+#   3 - Backup failure (credential parse, mysqldump, undersized dump/archive)
 #   4 - Insufficient disk space
 
 LOG=/var/log/wikibackup.log
@@ -16,7 +16,7 @@ KEEP_DAYS=7
 MIN_KEEP=3
 MONTHLY_KEEP=12         # earliest archive of each month is kept for this many months
 MIN_FINAL_BYTES=10485760  # 10 MiB — reject final archive below this
-SHRINK_THRESHOLD=0.5      # refuse to prune if newest backup < 50% of avg existing
+SHRINK_THRESHOLD=0.5      # skip pruning any archive under 50% of the average size (corruption guard)
 
 log() { echo "$(date -Iseconds) $*" | tee -a "$LOG" >&2; }
 
@@ -141,7 +141,7 @@ log "Compressing site files"
 nice -n 19 tar cJhf "$BKP_DIR/mediawiki-php-backup.xz" "$WIKI_WEB_DIR/" 2>> "$LOG" || \
     log "WARNING: site file tar exited non-zero (partial backup)"
 
-# Pack both into final archive
+# Pack both .xz payloads into final uncompressed .tar container
 log "Archiving into mediawiki-backup.tar"
 nice -n 19 tar -c --remove-files -f "$BKP_DIR/mediawiki-backup.tar" \
     "$BKP_DIR/mediawiki-sql-backup.xz" "$BKP_DIR/mediawiki-php-backup.xz" 2>> "$LOG"
@@ -156,8 +156,8 @@ if [ "$FINAL_BYTES" -lt "$MIN_FINAL_BYTES" ]; then
 fi
 
 # Move to syncthing-watched folder
-mv "$BKP_DIR/mediawiki-backup.tar" "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.tar"
+mv "$BKP_DIR/mediawiki-backup.tar" "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.xz.tar"
 
-FINAL_SIZE=$(du -sh "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.tar" | cut -f1)
-log "Backup complete: archivedwiki/mediawiki-backup-${STAMP}.tar ($FINAL_SIZE)"
+FINAL_SIZE=$(du -sh "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.xz.tar" | cut -f1)
+log "Backup complete: archivedwiki/mediawiki-backup-${STAMP}.xz.tar ($FINAL_SIZE)"
 exit 0
