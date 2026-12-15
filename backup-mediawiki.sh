@@ -111,40 +111,40 @@ prune_archives() {
 
 prune_archives "$BKP_DIR/archivedwiki" "$KEEP_DAYS" "$MIN_KEEP" "$MONTHLY_KEEP"
 
-# SQL dump — use pipefail so mysqldump failure propagates through the pipe to xz
+# SQL dump — use pipefail so mysqldump failure propagates through the pipe to zstd
 log "Starting SQL dump"
 set -o pipefail
 nice -n 19 mysqldump --single-transaction -u "$DB_LOGIN" --password="$DB_PASS" "$DB_NAME" -c \
-    2>> "$LOG" | xz > "$BKP_DIR/mediawiki-sql-backup.xz"
+    2>> "$LOG" | zstd -q -19 -T0 > "$BKP_DIR/mediawiki-sql-backup.zst"
 DUMP_RET=$?
 set +o pipefail
 
 if [ $DUMP_RET -ne 0 ]; then
-    log "ERROR: mysqldump/xz pipeline failed (exit $DUMP_RET)"
-    rm -f "$BKP_DIR/mediawiki-sql-backup.xz"
+    log "ERROR: mysqldump/zstd pipeline failed (exit $DUMP_RET)"
+    rm -f "$BKP_DIR/mediawiki-sql-backup.zst"
     exit 3
 fi
 
-SQL_SIZE=$(du -sh "$BKP_DIR/mediawiki-sql-backup.xz" | cut -f1)
+SQL_SIZE=$(du -sh "$BKP_DIR/mediawiki-sql-backup.zst" | cut -f1)
 log "SQL dump complete: $SQL_SIZE compressed"
 
 # Sanity check — reject suspiciously small dumps (under 10KB compressed)
-SQL_BYTES=$(stat -c%s "$BKP_DIR/mediawiki-sql-backup.xz")
+SQL_BYTES=$(stat -c%s "$BKP_DIR/mediawiki-sql-backup.zst")
 if [ "$SQL_BYTES" -lt 10240 ]; then
     log "ERROR: SQL dump is only ${SQL_BYTES} bytes — likely empty/corrupt, aborting"
-    rm -f "$BKP_DIR/mediawiki-sql-backup.xz"
+    rm -f "$BKP_DIR/mediawiki-sql-backup.zst"
     exit 3
 fi
 
 # Tar site files (best-effort — wikibackup may lack read access to some paths)
 log "Compressing site files"
-nice -n 19 tar cJhf "$BKP_DIR/mediawiki-php-backup.xz" "$WIKI_WEB_DIR/" 2>> "$LOG" || \
+nice -n 19 tar -I 'zstd -q -19 -T0' -chf "$BKP_DIR/mediawiki-php-backup.zst" "$WIKI_WEB_DIR/" 2>> "$LOG" || \
     log "WARNING: site file tar exited non-zero (partial backup)"
 
-# Pack both .xz payloads into final uncompressed .tar container
+# Pack both .zst payloads into final uncompressed .tar container
 log "Archiving into mediawiki-backup.tar"
 nice -n 19 tar -c --remove-files -f "$BKP_DIR/mediawiki-backup.tar" \
-    "$BKP_DIR/mediawiki-sql-backup.xz" "$BKP_DIR/mediawiki-php-backup.xz" 2>> "$LOG"
+    "$BKP_DIR/mediawiki-sql-backup.zst" "$BKP_DIR/mediawiki-php-backup.zst" 2>> "$LOG"
 
 # Final size sanity check — protects against a partial/wiped backup
 # replacing good archives in the synced folder
@@ -156,8 +156,8 @@ if [ "$FINAL_BYTES" -lt "$MIN_FINAL_BYTES" ]; then
 fi
 
 # Move to syncthing-watched folder
-mv "$BKP_DIR/mediawiki-backup.tar" "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.xz.tar"
+mv "$BKP_DIR/mediawiki-backup.tar" "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.zst.tar"
 
-FINAL_SIZE=$(du -sh "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.xz.tar" | cut -f1)
-log "Backup complete: archivedwiki/mediawiki-backup-${STAMP}.xz.tar ($FINAL_SIZE)"
+FINAL_SIZE=$(du -sh "$BKP_DIR/archivedwiki/mediawiki-backup-${STAMP}.zst.tar" | cut -f1)
+log "Backup complete: archivedwiki/mediawiki-backup-${STAMP}.zst.tar ($FINAL_SIZE)"
 exit 0
